@@ -193,6 +193,7 @@ def train_classifier_head(
         max_steps=max_steps,
         enable_checkpointing=False,
         logger=False,
+        strategy='ddp_find_unused_parameters_true',
         **trainer_val_kwargs,
     )
     trainer.fit(feature_decoder, train_dataloaders=train_loader, val_dataloaders=val_loader)
