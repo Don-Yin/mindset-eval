@@ -47,9 +47,11 @@ def get_device() -> torch.device:
 
 def model_transform(model) -> transforms.Compose:
     cfg = model.pretrained_cfg
+    h, w = cfg["input_size"][-2:]
     return transforms.Compose(
         [
-            transforms.Resize(cfg["input_size"][-1]),
+            transforms.Resize(min(h, w)),
+            transforms.CenterCrop((h, w)),
             transforms.ToTensor(),
             transforms.Normalize(cfg["mean"], cfg["std"]),
         ]

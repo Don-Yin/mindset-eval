@@ -1,15 +1,15 @@
 #!/bin/bash
 # Train a single classifier head per model (SigLIP + V-JEPA with attentive token pooling)
-# and evaluate across all 7 shape recognition datasets.
+# on Hugging Face ImageNet-1k Parquet files and evaluate across all 7 shape recognition datasets.
 #
-# Usage (ImageNet ImageFolder training -> 1000-class head mapped via imagenet_to_silhouettes.json):
-#   ./bin/shape_recognition/run_siglip_vjepa_shapes.sh /path/to/imagenet/train
+# Usage:
+#   ./bin/shape_recognition/run_siglip_vjepa_shapes.sh /path/to/imagenet/data
 #
-# Or pass --train_annotations_file to train_and_eval_head.py directly for CSV-based training.
+# Remove --hf_streaming below if you prefer Hugging Face datasets to materialize Arrow cache on disk.
 
 set -euo pipefail
 
-TRAIN_IMAGE_FOLDER="${1:-data/datasets/imagenet/train}"
+TRAIN_PARQUET_DIR="${1:-data/datasets/imagenet/data}"
 
 MODELS=(
   "vit_so400m_patch14_siglip_378.v2_webli"
@@ -28,7 +28,8 @@ TEST_ANNOTATIONS=(
 
 uv run python -m scripts.shape_recognition.train_and_eval_head \
   --models "${MODELS[@]}" \
-  --train_image_folder "${TRAIN_IMAGE_FOLDER}" \
+  --train_hf_parquet "${TRAIN_PARQUET_DIR}" \
+  --hf_streaming \
   --model_classes_file "data/imagenet/imagenet_synset.json" \
   --annotation_mapping_file "data/imagenet/imagenet_to_silhouettes.json" \
   --unmapped_mode discard \
@@ -39,4 +40,6 @@ uv run python -m scripts.shape_recognition.train_and_eval_head \
   --batch_size 64 \
   --max_steps 5000 \
   --val_check_interval 500 \
+  --limit_val_batches 50 \
+  --num_workers 4 \
   --overwrite_recordings

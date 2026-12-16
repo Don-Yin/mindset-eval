@@ -1,5 +1,8 @@
+import os
 import logging
+from pathlib import Path
 from typing import Callable, Literal
+
 import torch
 import torch.nn as nn
 import lightning.pytorch as pl
@@ -63,6 +66,29 @@ class MeanTokenPooler(nn.Module):
         return x.flatten(1)
 
 
+def resolve_penultimate_layer(model: torch.nn.Module) -> str:
+    """Resolve the penultimate representation hook for timm, SigLIP, and V-JEPA models.
+
+    - Standard timm classifiers (ResNet, ConvNeXt, ViT, DeiT3, FocalNet, Swin): '<clf>:in'
+    - Headless timm encoders like SigLIP (get_classifier() is Identity): 'head:out'
+    - V-JEPA encoders (no get_classifier(), norms_block.3 is last leaf): 'norms_block.3:out'
+    """
+    if hasattr(model, "get_classifier"):
+        clf = model.get_classifier()
+        if clf is not None and not isinstance(clf, torch.nn.Identity):
+            for name, mod in model.named_modules():
+                if mod is clf and name:
+                    return f"{name}:in"
+
+    named_leaves = [
+        name for name, mod in model.named_modules() if name and not list(mod.children())
+    ]
+    if not named_leaves:
+        raise RuntimeError("Could not determine penultimate layer for model.")
+    return f"{named_leaves[-1]}:out"
+
+
+
 class FeatureDecoder(pl.LightningModule):
     def __init__(
         self,
@@ -97,6 +123,7 @@ class FeatureDecoder(pl.LightningModule):
         self._hooks = []
         self._decoders = nn.ModuleDict()
         self._extracted_features = {}
+        self._pending_optimizer_state = None
         self._register_hooks()
         self._init_decoders()
         if not self.finetune_model:
@@ -181,7 +208,17 @@ class FeatureDecoder(pl.LightningModule):
         parameters = list(self._decoders.parameters())
         if self.finetune_model:
             parameters = parameters + list(self.net.parameters())
-        return torch.optim.AdamW(parameters, lr=self.lr, weight_decay=self.weight_decay)
+        optimizer = torch.optim.AdamW(parameters, lr=self.lr, weight_decay=self.weight_decay)
+        if self._pending_optimizer_state is not None:
+            optimizer.load_state_dict(self._pending_optimizer_state)
+            self._pending_optimizer_state = None
+        return optimizer
+
+    def load_head_checkpoint(self, ckpt: dict, load_optimizer: bool = False) -> None:
+        """Restore only the decoder head weights (and optionally optimizer state) from a checkpoint dict."""
+        self._decoders.load_state_dict(ckpt["decoders_state_dict"])
+        if load_optimizer and ckpt.get("optimizer_state_dict") is not None:
+            self._pending_optimizer_state = ckpt["optimizer_state_dict"]
 
     def _format_input(self, target):
         if isinstance(self.loss, nn.CrossEntropyLoss):
@@ -248,3 +285,98 @@ class FeatureDecoder(pl.LightningModule):
             val = extract_stream_tensor(args, output, stream, layer_name=name)
             self._extracted_features[name] = (val.detach() if not self.finetune_model else val)
         return hook
+
+
+def _to_cpu(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu(v) for v in obj]
+    return obj
+
+
+def _atomic_save(payload: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+class HeadOnlyCheckpoint(pl.Callback):
+    """Saves only FeatureDecoder._decoders weights (never self.net) on rank 0."""
+
+    def __init__(
+        self,
+        save_dir: str | Path,
+        model_name: str,
+        class_names: list[str],
+        step_offset: int = 0,
+        best_val_loss: float = float("inf"),
+        save_every_n_steps: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.save_dir = Path(save_dir)
+        self.model_name = model_name
+        self.class_names = list(class_names)
+        self.step_offset = int(step_offset)
+        self.best_val_loss = float(best_val_loss)
+        self.save_every_n_steps = save_every_n_steps
+        self.best_path = self.save_dir / "decoder_head_best.pt"
+        self.last_path = self.save_dir / "decoder_head_last.pt"
+
+    def _mean_metric(self, trainer: pl.Trainer, prefix: str) -> float | None:
+        vals = [
+            float(v.item() if isinstance(v, torch.Tensor) else v)
+            for k, v in trainer.callback_metrics.items()
+            if k.startswith(prefix)
+        ]
+        return sum(vals) / len(vals) if vals else None
+
+    def _payload(
+        self, trainer: pl.Trainer, pl_module: FeatureDecoder, include_opt: bool
+    ) -> dict:
+        opt_state = (
+            _to_cpu(trainer.optimizers[0].state_dict())
+            if include_opt and trainer.optimizers
+            else None
+        )
+        return {
+            "model_name": self.model_name,
+            "decode_from": list(pl_module.decode_from),
+            "token_pool": pl_module.token_pool,
+            "pool_num_heads": pl_module.pool_num_heads,
+            "class_names": self.class_names,
+            "global_step": int(self.step_offset + trainer.global_step),
+            "val_loss": self._mean_metric(trainer, "val-loss/"),
+            "val_acc": self._mean_metric(trainer, "val-acc/"),
+            "decoders_state_dict": _to_cpu(pl_module._decoders.state_dict()),
+            "optimizer_state_dict": opt_state,
+        }
+
+    def on_validation_end(self, trainer: pl.Trainer, pl_module: FeatureDecoder) -> None:
+        if trainer.sanity_checking or not trainer.is_global_zero:
+            return
+        last = self._payload(trainer, pl_module, include_opt=True)
+        _atomic_save(last, self.last_path)
+        if last["val_loss"] is not None and last["val_loss"] < self.best_val_loss:
+            self.best_val_loss = last["val_loss"]
+            _atomic_save(self._payload(trainer, pl_module, include_opt=False), self.best_path)
+            _logger.info(
+                f"[{self.model_name}] New best head (step={last['global_step']}, "
+                f"val_loss={last['val_loss']:.4f}) -> <{self.best_path}>"
+            )
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx) -> None:
+        if (
+            self.save_every_n_steps
+            and trainer.is_global_zero
+            and trainer.global_step > 0
+            and trainer.global_step % self.save_every_n_steps == 0
+        ):
+            _atomic_save(self._payload(trainer, pl_module, include_opt=True), self.last_path)
+
+    def on_fit_end(self, trainer: pl.Trainer, pl_module: FeatureDecoder) -> None:
+        if trainer.is_global_zero:
+            _atomic_save(self._payload(trainer, pl_module, include_opt=True), self.last_path)
